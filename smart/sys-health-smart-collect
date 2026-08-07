@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Poll SMART for the fixed disks and write a compact cache the login banner reads.
+# Line format:  dev|TYPE|HEALTH|tempC|life%|reallocated
+out=/var/lib/sys-health/smart.tmp
+: > "$out"
+for d in sda sdb sdc sdd; do
+  [ -b "/dev/$d" ] || continue
+  info=$(smartctl -HA "/dev/$d" 2>/dev/null) || continue
+  [ -z "$info" ] && continue
+  rota=$(cat "/sys/block/$d/queue/rotational" 2>/dev/null)
+  type=$([ "$rota" = 0 ] && echo SSD || echo HDD)
+  health=$(awk '/overall-health/{print $NF}' <<<"$info"); health=${health:-UNKNOWN}
+  temp=$(awk '/Temperature_Celsius|Airflow_Temperature_Cel/{print $10; exit}' <<<"$info")
+  life=$(awk '/Wear_Leveling_Count/{print $4+0; exit}' <<<"$info")          # normalized ~ % life left (SSD)
+  realloc=$(awk '/Reallocated_Sector_Ct/{print $10+0; exit}' <<<"$info"); realloc=${realloc:-0}
+  printf '%s|%s|%s|%s|%s|%s\n' "$d" "$type" "$health" "${temp:-?}" "${life:--}" "$realloc" >> "$out"
+done
+mv "$out" /var/lib/sys-health/smart
+chmod 0644 /var/lib/sys-health/smart

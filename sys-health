@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# sys-health — component health snapshot (login banner + on-demand).
+# Runs fully as your user; no root. SSD/HDD SMART comes from a root-written
+# cache (/var/lib/sys-health/smart) if the smart timer is installed.
+# Pending-updates count is cached and refreshed in the background so login
+# never blocks on `checkupdates`.
+
+shopt -s extglob
+
+# ---------- palette (only when writing to a terminal) ----------
+if [ -t 1 ]; then
+  R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'
+  P=$'\e[38;5;141m'      # violet    — labels / title
+  PD=$'\e[38;5;97m'      # muted purple — panel chrome
+  DIM=$'\e[2m'; BLD=$'\e[1m'; N=$'\e[0m'
+else
+  R=; G=; Y=; P=; PD=; DIM=; BLD=; N=
+fi
+
+# hot VAL WARN CRIT  -> green/yellow/red (higher value = worse)
+hot() { local v=${1%%.*} w=$2 c=$3; v=${v:-0}
+  if   [ "$v" -ge "$c" ] 2>/dev/null; then printf '%s' "$R"
+  elif [ "$v" -ge "$w" ] 2>/dev/null; then printf '%s' "$Y"
+  else printf '%s' "$G"; fi; }
+# cold VAL WARN CRIT -> green/yellow/red (lower value = worse, e.g. life left)
+cold() { local v=${1%%.*} w=$2 c=$3; v=${v:-100}
+  if   [ "$v" -le "$c" ] 2>/dev/null; then printf '%s' "$R"
+  elif [ "$v" -le "$w" ] 2>/dev/null; then printf '%s' "$Y"
+  else printf '%s' "$G"; fi; }
+
+# col STRING WIDTH — emit STRING then pad with spaces to WIDTH *visible* cols
+# (strips ANSI escapes and counts multibyte glyphs like ° as one column).
+col() { local s=$1 w=$2 e=$'\e' bare pad
+  bare=${s//$e\[*([0-9;])m/}
+  pad=$(( w - ${#bare} )); [ "$pad" -lt 0 ] && pad=0
+  printf '%s%*s' "$s" "$pad" ''; }
+
+# panel primitives
+row()  { printf '%s │%s  %s%-9s%s' "$PD" "$N" "$P" "$1" "$N"; }   # gutter + label
+gut()  { printf '%s │%s\n' "$PD" "$N"; }                          # blank gutter line
+
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/sys-health"; mkdir -p "$CACHE" 2>/dev/null
+
+# ---------- terminal width ----------
+# Layout adapts to the pane: optional segments drop out narrowest-first
+# instead of wrapping and shredding the gutter. Thresholds are measured
+# against each row's real width, not guessed.
+TW=
+[ -t 1 ] && TW=$(tput cols 2>/dev/null)
+TW=${TW:-${COLUMNS:-80}}
+
+# ---------- crest (generative header mark) ----------
+# Lineage: a drunken-bishop walk (OpenSSH randomart) on a mirrored grid
+# (GitHub-identicon symmetry — the mirror is what makes noise look designed),
+# rendered in the roguelike shade ramp. Seeded Urbit-sigil style: part stable
+# identity (machine-id) so it's recognizably THIS box's mark, part volatile
+# moment (uptime, loadavg, $RANDOM) so no two renders match. One shot at
+# render time — pure bash arithmetic, no subprocess, nothing animates.
+# Opt out with SYS_HEALTH_CREST=0.
+CREST0= CREST1=
+# title ends ~col 46; crest needs cols 51-65. Below 66 it sits out entirely —
+# a crest that wraps is worse than no crest.
+if [ "${SYS_HEALTH_CREST:-1}" != 0 ] && [ "$TW" -ge 66 ]; then
+  # stable half of the seed: djb2 over machine-id
+  cmid=$(cat /etc/machine-id 2>/dev/null); cmid=${cmid:-$(uname -n)}
+  cs=5381
+  for ((ci=0; ci<${#cmid}; ci++)); do
+    printf -v cch '%d' "'${cmid:ci:1}"
+    cs=$(( (cs*33 + cch) & 0xFFFFFFFF ))
+  done
+  # volatile half: this exact moment leaves its mark
+  read -r cup _ < /proc/uptime; read -r cl1 _ < /proc/loadavg
+  cs=$(( cs ^ (RANDOM<<17) ^ (RANDOM<<2) ^ ${cup%.*} ^ ${cl1//[!0-9]/} ))
+  c_rnd() {  # xorshift32
+    cs=$(( (cs ^ (cs<<13)) & 0xFFFFFFFF ))
+    cs=$((  cs ^ (cs>>17) ))
+    cs=$(( (cs ^ (cs<<5))  & 0xFFFFFFFF )); }
+
+  # bishop walk on the 7x2 half-grid; counts pile up where it lingers
+  CW=7 CH=2; ccnt=()
+  for ((ci=0; ci<CW*CH; ci++)); do ccnt[ci]=0; done
+  cx=$(( cs % CW )); cy=$(( (cs>>4) % CH ))
+  for ((ci=0; ci<36; ci++)); do
+    c_rnd
+    case $(( cs & 3 )) in
+      0) ((cx>0))     && ((cx--)); ((cy>0))     && ((cy--)) ;;
+      1) ((cx<CW-1))  && ((cx++)); ((cy>0))     && ((cy--)) ;;
+      2) ((cx>0))     && ((cx--)); ((cy<CH-1))  && ((cy++)) ;;
+      3) ((cx<CW-1))  && ((cx++)); ((cy<CH-1))  && ((cy++)) ;;
+    esac
+    ccnt[cy*CW+cx]=$(( ${ccnt[cy*CW+cx]} + 1 ))
+  done
+
+  # render: shade ramp + violet gradient, mirrored to full width.
+  # Ornament lane only — never green/yellow/red, so it can't be read as data.
+  cramp=( ' ' '·' '░' '▒' '▓' '█' )
+  if [ -n "$P" ]; then
+    csh=( '' $'\e[38;5;60m' $'\e[38;5;97m' $'\e[38;5;104m' $'\e[38;5;141m' $'\e[38;5;183m' )
+  else
+    csh=( '' '' '' '' '' '' )
+  fi
+  for ((cy=0; cy<CH; cy++)); do
+    cline=
+    for ((cx=0; cx<CW; cx++)); do          # left half
+      cc=${ccnt[cy*CW+cx]}; ((cc>5)) && cc=5
+      cline+="${csh[cc]}${cramp[cc]}${N}"
+    done
+    for ((cx=CW-1; cx>=0; cx--)); do       # mirror
+      cc=${ccnt[cy*CW+cx]}; ((cc>5)) && cc=5
+      cline+="${csh[cc]}${cramp[cc]}${N}"
+    done
+    [ "$cy" -eq 0 ] && CREST0=$cline || CREST1=$cline
+  done
+  unset -f c_rnd
+fi
+
+# ---------- header ----------
+echo
+ctitle=$(printf ' %s╭─%s %s%ssystem health%s   %s%s · %s%s' \
+  "$PD" "$N" "$BLD" "$P" "$N" "$DIM" "$(uname -n)" "$(date '+%a %H:%M')" "$N")
+if [ -n "$CREST0" ]; then
+  # crest rides the two lines the header already owns — costs zero rows
+  printf '%s  %s\n' "$(col "$ctitle" 49)" "$CREST0"
+  printf '%s  %s\n' "$(col "$PD │$N" 49)" "$CREST1"
+else
+  printf '%s\n' "$ctitle"
+  gut
+fi
+
+# ---------- uptime ----------
+up=$(uptime -p 2>/dev/null | sed 's/^up //'); up=${up:-?}
+row uptime; printf '%s\n' "$up"
+
+# ---------- load ----------
+read -r l1 l5 l15 _ < /proc/loadavg
+nc=$(nproc 2>/dev/null || echo 1)
+lc=$(hot "$l1" "$nc" "$((nc*2))")
+row load
+printf '%s%s%s  %s%s  %s%s  %s(%s cores)%s\n' \
+  "$lc" "$l1" "$N"  "$DIM" "$l5"  "$l15" "$N"  "$DIM" "$nc" "$N"
+
+# ---------- cpu temp + governor ----------
+# Tctl/Tdie = AMD (k10temp), "Package id 0" = Intel (coretemp). First match wins.
+ctemp=$(sensors 2>/dev/null | awk -F'+' '/^(Tctl|Tdie|Package id 0):/{split($2,a,"."); print a[1]; exit}')
+gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null); gov=${gov:-?}
+ctc=$(hot "${ctemp:-0}" 65 80)
+row cpu
+printf '%s   %s%s%s\n' "$(col "$ctc${ctemp:-?}°C$N" 6)" "$DIM" "$gov" "$N"
+
+# ---------- memory ----------
+read -r memused memtot mempct < <(free -m | awk '/^Mem:/{printf "%d %d %d", $3, $2, ($3*100/$2)}')
+read -r ugib tgib < <(awk -v u="$memused" -v t="$memtot" 'BEGIN{printf "%.1f %.1f", u/1024, t/1024}')
+mc=$(hot "$mempct" 80 92)
+row memory
+printf '%s   %s%s / %s GiB%s\n' "$(col "$mc$mempct%$N" 6)" "$DIM" "$ugib" "$tgib" "$N"
+
+# ---------- gpu (amdgpu; one row per card) ----------
+# Everything comes from sysfs, so this needs no root and no vendor tool.
+# Cards bound to vfio-pci are deliberately skipped here — they belong to a
+# guest, not to us; they show up under `vm` below instead.
+gpu_i=0
+for _dev in /sys/class/drm/card[0-9]*/device; do
+  [ -r "$_dev/vendor" ] || continue
+  [ "$(basename "$(readlink -f "$_dev/driver" 2>/dev/null)" 2>/dev/null)" = amdgpu ] || continue
+
+  gtemp='?'; gpwr='?'; gfan=
+  for _h in "$_dev"/hwmon/hwmon*; do
+    [ -r "$_h/temp1_input" ] || continue
+    gtemp=$(( $(cat "$_h/temp1_input"    2>/dev/null || echo 0) / 1000 ))
+    gpwr=$((  $(cat "$_h/power1_average" 2>/dev/null || echo 0) / 1000000 ))
+    gfan=$(cat "$_h/fan1_input" 2>/dev/null)
+    break
+  done
+
+  gutil=$(cat "$_dev/gpu_busy_percent" 2>/dev/null)
+  read -r vused vtot < <(awk \
+    -v u="$(cat "$_dev/mem_info_vram_used"  2>/dev/null || echo 0)" \
+    -v t="$(cat "$_dev/mem_info_vram_total" 2>/dev/null || echo 1)" \
+    'BEGIN{printf "%.1f %.1f", u/1073741824, t/1073741824}')
+
+  # marketing name out of lspci: "Navi 48 [Radeon AI PRO R9700]" -> the brackets
+  gname=$(lspci -mm -s "$(basename "$(readlink -f "$_dev")")" 2>/dev/null | awk -F'"' '{print $6}')
+  gname=${gname##*[}; gname=${gname%]}
+
+  gtc=$(hot "$gtemp" 75 90)
+  guc=$(hot "${gutil:-0}" 85 96)
+
+  [ "$gpu_i" -eq 0 ] && row gpu || row "gpu$gpu_i"
+  printf '%s   %s%s%%%s util   %s%s / %s GiB%s   %s%sW%s' \
+    "$(col "$gtc$gtemp°C$N" 6)"  "$guc" "${gutil:-?}" "$N" \
+    "$DIM" "$vused" "$vtot" "$N"  "$DIM" "$gpwr" "$N"
+  # base row ends ~col 55; rpm reaches ~64, card name ~86
+  [ -n "$gfan"  ] && [ "$TW" -ge 66 ] && printf '   %s%srpm%s' "$DIM" "$gfan" "$N"
+  [ -n "$gname" ] && [ "$TW" -ge 88 ] && printf '   %s%s%s'    "$DIM" "$gname" "$N"
+  echo
+  gpu_i=$((gpu_i+1))
+done
+
+# ---------- vm / gpu passthrough (libvirt) ----------
+# The read-only URI (-r) is deliberate: a read-write connection to
+# qemu:///system trips a polkit auth prompt, and a login banner must never
+# block on a password. stdin is closed and every call is bounded by `timeout`
+# for the same reason. Opt out with SYS_HEALTH_VM=0.
+if [ "${SYS_HEALTH_VM:-1}" != 0 ] && command -v virsh >/dev/null 2>&1 \
+   && { systemctl is-active --quiet libvirtd  2>/dev/null \
+     || systemctl is-active --quiet virtqemud 2>/dev/null; }; then
+  VIRSH=(virsh -r -c qemu:///system)
+  vfirst=1
+
+  while read -r vid vname vstate; do
+    [ -z "$vname" ] && continue
+    case "$vstate" in
+      running) vcol=$G;   vdot='●' ;;
+      paused)  vcol=$Y;   vdot='◐' ;;
+      *)       vcol=$DIM; vdot='○' ;;
+    esac
+    [ $vfirst -eq 1 ] && row vm || row ''; vfirst=0
+    printf '%s%s %s%s   %s%s%s' "$vcol" "$vdot" "$vname" "$N" "$vcol" "$vstate" "$N"
+    if [ "$vstate" = running ]; then
+      vinfo=$(timeout 3 "${VIRSH[@]}" dominfo "$vname" 2>/dev/null </dev/null)
+      vcpu=$(awk -F: '/^CPU\(s\)/{gsub(/ /,"",$2); print $2}' <<<"$vinfo")
+      vmem=$(awk -F: '/^Used memory/{print $2+0}' <<<"$vinfo" \
+             | awk '{printf "%.1f", $1/1048576}')
+      printf '   %s%s vcpu · %s GiB%s' "$DIM" "${vcpu:-?}" "${vmem:-?}" "$N"
+    fi
+    echo
+  done < <(timeout 3 "${VIRSH[@]}" list --all 2>/dev/null </dev/null | tail -n +3)
+
+  # GPUs handed to a guest (vfio-pci + VGA class), plus the looking-glass buffer
+  pt=""
+  for _d in /sys/bus/pci/devices/*; do
+    [ "$(basename "$(readlink -f "$_d/driver" 2>/dev/null)" 2>/dev/null)" = vfio-pci ] || continue
+    case "$(cat "$_d/class" 2>/dev/null)" in 0x0300*) ;; *) continue ;; esac
+    pn=$(lspci -mm -s "$(basename "$_d")" 2>/dev/null | awk -F'"' '{print $6}')
+    pn=${pn##*[}; pn=${pn%]}
+    pt="${pt:+$pt, }${pn:-$(basename "$_d")}"
+  done
+  if [ -n "$pt" ]; then
+    [ $vfirst -eq 1 ] && row vm || row ''; vfirst=0
+    printf '%spassthrough: %s%s' "$DIM" "$pt" "$N"
+    LG=/dev/shm/looking-glass
+    # "passthrough: <name>" ends ~col 46; the LG segment reaches ~col 72
+    if [ -r "$LG" ] && [ "$TW" -ge 74 ]; then
+      printf '%s  ·  looking-glass %s MiB%s' "$DIM" \
+        "$(( $(stat -c %s "$LG" 2>/dev/null || echo 0) / 1048576 ))" "$N"
+    fi
+    echo
+  fi
+fi
+
+# ---------- disk usage ----------
+row disk; first=1
+while read -r used pct mnt; do
+  pc=$(hot "${pct%\%}" 80 90)
+  [ $first -eq 1 ] || printf '%s  ·  %s' "$DIM" "$N"; first=0
+  printf '%s%s %s%s%s' "$DIM" "${mnt/#\/run\/media\/solteris\//}" "$pc" "$pct" "$N"
+done < <(df -h --output=used,pcent,target / /home /run/media/solteris/ws-hdd1 2>/dev/null | tail -n +2)
+echo
+
+# ---------- SMART (from root-written cache) ----------
+SMART=/var/lib/sys-health/smart
+if [ -r "$SMART" ]; then
+  age=$(( ( $(date +%s) - $(stat -c %Y "$SMART" 2>/dev/null || echo 0) ) / 60 ))
+  if [ "$TW" -lt 92 ]; then
+    # narrow: the per-drive spread (~90 cols on 4 drives) collapses to a
+    # summary that keeps the two things worth knowing — failures and the
+    # worst wear figure. Details are one `sys-health` away in a wide pane.
+    nd=0; nbad=0; badlist=; wl=
+    while IFS='|' read -r dev typ health temp life realloc; do
+      [ -z "$dev" ] && continue
+      nd=$((nd+1))
+      [ "$health" = "PASSED" ] || { nbad=$((nbad+1)); badlist="$badlist $dev"; }
+      if [ -n "$life" ] && [ "$life" != "-" ]; then
+        [ -z "$wl" ] || [ "$life" -lt "$wl" ] && wl=$life
+      fi
+    done < "$SMART"
+    row ssd
+    if [ "$nbad" -eq 0 ]; then
+      printf '%s●%s %s ok' "$G" "$N" "$nd"
+      [ -n "$wl" ] && printf '   %sworst life %s%s%%%s' "$DIM" "$(cold "$wl" 20 10)" "$wl" "$N"
+    else
+      printf '%s● %s failing:%s%s%s' "$R" "$nbad" "$N" "$R" "$badlist" "$N"
+    fi
+    printf '   %s(%sm ago)%s\n' "$DIM" "$age" "$N"
+  else
+    row ssd; first=1
+    while IFS='|' read -r dev typ health temp life realloc; do
+      [ -z "$dev" ] && continue
+      [ $first -eq 1 ] || printf '   '; first=0
+      if [ "$health" = "PASSED" ]; then hcol=$G; else hcol=$R; fi
+      if [ -n "$life" ] && [ "$life" != "-" ]; then
+        lc2=$(cold "$life" 20 10); extra="$lc2${life}% life$N"
+      else
+        extra="${DIM}${realloc:-0} realloc$N"; [ "${realloc:-0}" != 0 ] && extra="$R${realloc} realloc$N"
+      fi
+      printf '%s%s%s %s %s' "$DIM" "$dev" "$N" "$hcol●$N" "$extra"
+    done < "$SMART"
+    printf '   %s(%sm ago)%s\n' "$DIM" "$age" "$N"
+  fi
+else
+  row ssd; printf '%s—  run the smart-timer installer to enable SSD health%s\n' "$DIM" "$N"
+fi
+
+# ---------- failed services ----------
+failed=$(systemctl --failed --no-legend 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+nfail=$(echo -n "$failed" | wc -w)
+row services
+if [ "$nfail" -eq 0 ]; then printf '%s0 failed%s\n' "$G" "$N"
+else printf '%s%s failed%s  %s%s%s\n' "$R" "$nfail" "$N" "$DIM" "$failed" "$N"; fi
+
+# ---------- pending updates (cached; refreshed in background) ----------
+uf="$CACHE/updates"; ucount="?"
+[ -r "$uf" ] && ucount=$(cat "$uf" 2>/dev/null)
+# refresh in background if missing or older than 30 min
+if [ ! -r "$uf" ] || [ $(( $(date +%s) - $(stat -c %Y "$uf" 2>/dev/null || echo 0) )) -gt 1800 ]; then
+  ( checkupdates 2>/dev/null | wc -l > "$uf.tmp" && mv "$uf.tmp" "$uf" ) >/dev/null 2>&1 &
+  disown 2>/dev/null
+fi
+uc=$([ "$ucount" = 0 ] && printf '%s' "$G" || printf '%s' "$Y")
+row updates; printf '%s%s pending%s\n' "$uc" "$ucount" "$N"
+
+# ---------- arch news (informant; cached + refreshed in background) ----------
+# `informant list --unread` has no side effects (unlike `informant check`,
+# which marks a lone item read). Never blocks login: count comes from cache.
+if command -v informant >/dev/null 2>&1; then
+  nf="$CACHE/news"; ncount="?"
+  [ -r "$nf" ] && ncount=$(cat "$nf" 2>/dev/null)
+  if [ ! -r "$nf" ] || [ $(( $(date +%s) - $(stat -c %Y "$nf" 2>/dev/null || echo 0) )) -gt 1800 ]; then
+    ( informant list --unread 2>/dev/null | grep -c . > "$nf.tmp" && mv "$nf.tmp" "$nf" ) >/dev/null 2>&1 &
+    disown 2>/dev/null
+  fi
+  row news
+  if   [ "$ncount" = "?" ];   then printf '%schecking…%s\n' "$DIM" "$N"
+  elif [ "$ncount" -eq 0 ] 2>/dev/null; then printf '%s0 unread%s\n' "$G" "$N"
+  else printf '%s● %s unread%s   %sinformant read%s\n' "$P" "$ncount" "$N" "$DIM" "$N"; fi
+fi
+
+# ---------- vpn (mullvad) ----------
+if command -v mullvad >/dev/null 2>&1; then
+  ms=$(mullvad status 2>/dev/null | head -1)
+  row vpn
+  case "$ms" in
+    # "Disconnected" contains "connected", so it MUST be tested first.
+    *[Dd]isconnected*|*[Bb]locked*) printf '%s%s%s\n' "$R" "$ms" "$N" ;;
+    *[Cc]onnecting*)                printf '%s%s%s\n' "$Y" "$ms" "$N" ;;
+    *[Cc]onnected*)                 printf '%s%s%s\n' "$G" "$ms" "$N" ;;
+    *)                              printf '%s%s%s\n' "$Y" "${ms:-unknown}" "$N" ;;
+  esac
+fi
+
+# ---------- footer ----------
+gut
+printf ' %s╰─%s\n\n' "$PD" "$N"

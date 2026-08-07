@@ -1,0 +1,5 @@
+[Unit]
+Description=Collect SMART health into cache for login banner
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sys-health-smart-collect
