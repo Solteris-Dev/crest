@@ -7,6 +7,41 @@
 
 shopt -s extglob
 
+# ---------- configuration ----------
+# Defaults here; override in ~/.config/sys-health/config, which is sourced as
+# shell (same trust model as .bashrc — it's your own file on your own box).
+# Note the network rows all default OFF. A login banner has no business
+# talking to the internet just because someone installed it; you turn each
+# one on by naming what you actually want watched.
+SH_CREST=${SH_CREST:-1}                 # generative header mark
+SH_VM=${SH_VM:-1}                       # libvirt guests + passthrough
+SH_SMART=${SH_SMART:-1}                 # SMART row (root-written cache)
+SH_DISKS=(/ /home)                      # df targets for the disk row
+SH_WIRE=${SH_WIRE:-0}                   # master switch for ALL network rows
+SH_WIRE_TIMEOUT=${SH_WIRE_TIMEOUT:-8}   # hard ceiling on any one request
+# Per-row TTLs, because these endpoints differ by ~1000x in weight. A single
+# global TTL would be wrong in both directions at once: it'd either hammer
+# YouTube or leave the near-free Twitch check needlessly stale.
+#   decapi      30 B   / 0.25s  -> check often
+#   youtube  ~190 KB   / 1.9s   -> 30 min ≈ 18 MB/day worst case; 5 min would
+#                                  be ~55 MB/day, which is rude for a banner
+SH_WIRE_TTL=${SH_WIRE_TTL:-900}         # fallback for rows without their own
+SH_TTL_SITES=${SH_TTL_SITES:-300}
+SH_TTL_WEATHER=${SH_TTL_WEATHER:-1800}
+SH_TTL_TWITCH=${SH_TTL_TWITCH:-120}
+SH_TTL_YOUTUBE=${SH_TTL_YOUTUBE:-1800}
+SH_SITES=()                             # ("https://example.com" ...)
+SH_WEATHER=                             # "lat,lon"  e.g. "47.61,-122.33"
+SH_TWITCH=()                            # ("channelname" ...)
+SH_YOUTUBE=()                           # ("UCxxxxxxxxxxxxxxxxxxxxxx" ...)
+
+SH_CONFIG=${SH_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/sys-health/config}
+[ -r "$SH_CONFIG" ] && . "$SH_CONFIG"
+
+# legacy env names, still honoured
+[ -n "${SYS_HEALTH_CREST+x}" ] && SH_CREST=$SYS_HEALTH_CREST
+[ -n "${SYS_HEALTH_VM+x}"    ] && SH_VM=$SYS_HEALTH_VM
+
 # ---------- palette (only when writing to a terminal) ----------
 if [ -t 1 ]; then
   R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'
@@ -41,6 +76,141 @@ gut()  { printf '%s │%s\n' "$PD" "$N"; }                          # blank gutt
 
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/sys-health"; mkdir -p "$CACHE" 2>/dev/null
 
+# ---------- the wire (network-backed rows) ----------
+# Contract, inherited from the updates/news rows: rendering NEVER touches the
+# network. It prints the last cached value, and if that value is stale it
+# forks a bounded refresh whose result lands on the *next* login. No network
+# row can ever make a shell slow to appear — that is the whole invariant.
+#
+# SECURITY — everything fetched is stripped of control characters BEFORE it
+# reaches the cache, so the render path only ever prints inert text.
+# Terminals *execute* escape sequences: piping a remote server's raw bytes
+# into every login shell hands that server your cursor, your title bar, and
+# on some emulators considerably more. Sanitize once, on write, at the only
+# point where untrusted bytes enter. See README "Remote content".
+# Strip every control character EXCEPT the newline — \n is the record
+# separator here, and deleting the \000-\037 range wholesale takes \012 with
+# it, collapsing the whole cache into one unparseable line. Tabs become
+# spaces rather than vanishing. The length cap is a backstop; fetchers
+# truncate their own free-text fields.
+wire_sane() {
+  LC_ALL=C tr '\t' ' ' \
+  | LC_ALL=C tr -d '\000-\010\013-\037\177' \
+  | LC_ALL=C tr -s ' ' \
+  | cut -c1-300
+}
+
+wire_stale() {   # FILE TTL — true if missing or past its TTL
+  [ -r "$1" ] || return 0
+  [ $(( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) )) -gt "$2" ]
+}
+
+# wire_refresh NAME FETCHFN [TTL] — fork a refresh if stale. The lock keeps a
+# burst of new terminals from stampeding one endpoint.
+#
+# The guard that matters: the fetcher's output decides whether the cache is
+# replaced at all. Capture first, THEN write — piping straight into the
+# sanitizer would hand the pipeline the sanitizer's exit status, so a failed
+# fetch would cheerfully truncate a perfectly good cache. On failure we leave
+# the previous value alone: a reading 40 minutes old beats no reading, and
+# a network error must never appear where data belongs.
+wire_refresh() {
+  local f="$CACHE/wire.$1" lk="$CACHE/wire.$1.lock" fn=$2 ttl=${3:-$SH_WIRE_TTL}
+  wire_stale "$f" "$ttl" || return 0
+  [ -d "$lk" ] && [ $(( $(date +%s) - $(stat -c %Y "$lk" 2>/dev/null || echo 0) )) -gt 180 ] \
+    && rmdir "$lk" 2>/dev/null
+  mkdir "$lk" 2>/dev/null || return 0
+  ( out=$("$fn" 2>/dev/null)
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | wire_sane > "$f.tmp" && [ -s "$f.tmp" ] && mv "$f.tmp" "$f"
+    fi
+    rm -f "$f.tmp" 2>/dev/null; rmdir "$lk" 2>/dev/null ) >/dev/null 2>&1 &
+  disown 2>/dev/null
+}
+wire_read() { cat "$CACHE/wire.$1" 2>/dev/null; }
+
+# wire_age NAME — minutes since the last *successful* refresh. mtime only
+# advances on success, so this stays honest: "live" that was true 25 minutes
+# ago is a materially different claim from "live" checked a minute ago, and
+# the volatile rows print it.
+wire_age() {
+  local f="$CACHE/wire.$1"
+  [ -r "$f" ] || return 1
+  printf '%d' $(( ( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ) / 60 ))
+}
+
+WCURL=(curl -sS --compressed --max-time "$SH_WIRE_TIMEOUT"
+       -A 'sys-health/crest (+https://github.com/Solteris-Dev/crest)')
+
+w_sites() {
+  local u host out
+  for u in "${SH_SITES[@]}"; do
+    host=${u#*://}; host=${host%%/*}
+    out=$("${WCURL[@]}" -o /dev/null -w '%{http_code} %{time_total}' "$u" 2>/dev/null)
+    printf '%s|%s|%s\n' "$host" "${out%% *}" \
+      "$(awk -v x="${out##* }" 'BEGIN{printf "%d", x*1000}' 2>/dev/null)"
+  done
+}
+
+w_weather() {
+  [ -n "$SH_WEATHER" ] || return 0
+  "${WCURL[@]}" "https://api.open-meteo.com/v1/forecast?latitude=${SH_WEATHER%%,*}&longitude=${SH_WEATHER##*,}&current=temperature_2m,weather_code&timezone=auto" \
+    2>/dev/null | jq -r '"\(.current.temperature_2m)|\(.current.weather_code)"' 2>/dev/null
+}
+
+# decapi is a third party. It never sees your identity, but it does learn
+# which channels you follow. Swap in the official Helix API if that matters.
+# Entries may be "name" or "name=Label"; the label is what gets displayed,
+# which matters far more for YouTube's 24-character channel IDs than here.
+w_twitch() {
+  local e c lbl out rc
+  for e in "${SH_TWITCH[@]}"; do
+    c=${e%%=*}; lbl=${e#*=}; [ "$lbl" = "$e" ] && lbl=$c
+    out=$("${WCURL[@]}" "https://decapi.me/twitch/uptime/$c" 2>/dev/null); rc=$?
+    if [ $rc -ne 0 ] || [ -z "$out" ]; then
+      printf 'tw|%s|unknown\n' "$lbl"
+    else
+      case "$out" in
+        *offline*)            printf 'tw|%s|off\n' "$lbl" ;;
+        *"not found"*|*rror*) printf 'tw|%s|unknown\n' "$lbl" ;;
+        *)                    printf 'tw|%s|live|%s\n' "$lbl" "$out" ;;
+      esac
+    fi
+  done
+}
+
+# No public no-auth API exists, so this reads the channel's /live page and
+# looks for the marker YouTube embeds when a broadcast is running. ~150 KB
+# compressed per channel. Best-effort by nature: if YouTube reshapes that
+# page the row degrades to "off", it does not break the banner.
+# NB: the page is 1-3 MB decompressed. It goes to a temp file and is matched
+# with grep, NOT slurped into a variable — bash's `[[ $var == *needle* ]]` on
+# a multi-megabyte string degrades catastrophically (it hung for minutes in
+# testing). grep is linear and finishes in milliseconds.
+w_youtube() {
+  local e c lbl t tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/sys-health-yt.XXXXXX") || return 1
+  for e in "${SH_YOUTUBE[@]}"; do
+    c=${e%%=*}; lbl=${e#*=}; [ "$lbl" = "$e" ] && lbl=${c:0:10}
+    if ! "${WCURL[@]}" "https://www.youtube.com/channel/$c/live" > "$tmp" 2>/dev/null \
+       || [ ! -s "$tmp" ] || ! grep -qF 'ytInitialData' "$tmp"; then
+      # Fetch failed, consent wall, or YouTube reshaped the page. Absence of
+      # the live marker is NOT evidence of being offline — we only get to
+      # conclude "off" when the page still looks like a channel page. This
+      # sanity check is what keeps a scrape from silently lying.
+      printf 'yt|%s|unknown\n' "$lbl"
+    elif grep -qF '"isLive":true' "$tmp"; then
+      t=$(sed -n 's/.*<title>\([^<]*\)<\/title>.*/\1/p' "$tmp" | head -1)
+      t=${t% - YouTube}
+      t=${t//&amp;/&}; t=${t//&#39;/\'}; t=${t//&quot;/\"}; t=${t//&lt;/<}; t=${t//&gt;/>}
+      printf 'yt|%s|live|%s\n' "$lbl" "${t:0:44}"
+    else
+      printf 'yt|%s|off\n' "$lbl"
+    fi
+  done
+  rm -f "$tmp"
+}
+
 # ---------- terminal width ----------
 # Layout adapts to the pane: optional segments drop out narrowest-first
 # instead of wrapping and shredding the gutter. Thresholds are measured
@@ -60,7 +230,7 @@ TW=${TW:-${COLUMNS:-80}}
 CREST0= CREST1=
 # title ends ~col 46; crest needs cols 51-65. Below 66 it sits out entirely —
 # a crest that wraps is worse than no crest.
-if [ "${SYS_HEALTH_CREST:-1}" != 0 ] && [ "$TW" -ge 66 ]; then
+if [ "$SH_CREST" != 0 ] && [ "$TW" -ge 66 ]; then
   # stable half of the seed: djb2 over machine-id
   cmid=$(cat /etc/machine-id 2>/dev/null); cmid=${cmid:-$(uname -n)}
   cs=5381
@@ -139,6 +309,25 @@ row load
 printf '%s%s%s  %s%s  %s%s  %s(%s cores)%s\n' \
   "$lc" "$l1" "$N"  "$DIM" "$l5"  "$l15" "$N"  "$DIM" "$nc" "$N"
 
+# ---------- pressure (PSI) ----------
+# Load average counts runnable tasks; on a 24-core box a load of 4 tells you
+# almost nothing about whether anything is actually *stalled*. PSI measures
+# the share of time work spent waiting on a resource — the number you want
+# when the machine feels bad but load looks fine.
+if [ -r /proc/pressure/cpu ]; then
+  psi() { local f=$1 l; while read -r l; do
+            case $l in some*) set -- $l; printf '%s' "${2#avg10=}"; return ;; esac
+          done < "$f"; printf '?'; }
+  pcpu=$(psi /proc/pressure/cpu)
+  pmem=$(psi /proc/pressure/memory)
+  pio=$(psi  /proc/pressure/io)
+  row pressure
+  printf '%scpu%s %s%s%%%s   %smem%s %s%s%%%s   %sio%s %s%s%%%s\n' \
+    "$DIM" "$N" "$(hot "$pcpu" 10 40)" "$pcpu" "$N" \
+    "$DIM" "$N" "$(hot "$pmem"  5 20)" "$pmem" "$N" \
+    "$DIM" "$N" "$(hot "$pio"  10 40)" "$pio"  "$N"
+fi
+
 # ---------- cpu temp + governor ----------
 # Tctl/Tdie = AMD (k10temp), "Package id 0" = Intel (coretemp). First match wins.
 ctemp=$(sensors 2>/dev/null | awk -F'+' '/^(Tctl|Tdie|Package id 0):/{split($2,a,"."); print a[1]; exit}')
@@ -201,7 +390,7 @@ done
 # qemu:///system trips a polkit auth prompt, and a login banner must never
 # block on a password. stdin is closed and every call is bounded by `timeout`
 # for the same reason. Opt out with SYS_HEALTH_VM=0.
-if [ "${SYS_HEALTH_VM:-1}" != 0 ] && command -v virsh >/dev/null 2>&1 \
+if [ "$SH_VM" != 0 ] && command -v virsh >/dev/null 2>&1 \
    && { systemctl is-active --quiet libvirtd  2>/dev/null \
      || systemctl is-active --quiet virtqemud 2>/dev/null; }; then
   VIRSH=(virsh -r -c qemu:///system)
@@ -252,9 +441,11 @@ fi
 row disk; first=1
 while read -r used pct mnt; do
   pc=$(hot "${pct%\%}" 80 90)
+  # removable/media mounts show as their last component; real paths as-is
+  case $mnt in /run/media/*|/media/*|/mnt/*) disp=${mnt##*/} ;; *) disp=$mnt ;; esac
   [ $first -eq 1 ] || printf '%s  ·  %s' "$DIM" "$N"; first=0
-  printf '%s%s %s%s%s' "$DIM" "${mnt/#\/run\/media\/solteris\//}" "$pc" "$pct" "$N"
-done < <(df -h --output=used,pcent,target / /home /run/media/solteris/ws-hdd1 2>/dev/null | tail -n +2)
+  printf '%s%s %s%s%s' "$DIM" "$disp" "$pc" "$pct" "$N"
+done < <(df -h --output=used,pcent,target "${SH_DISKS[@]}" 2>/dev/null | tail -n +2)
 echo
 
 # ---------- SMART (from root-written cache) ----------
@@ -319,6 +510,28 @@ fi
 uc=$([ "$ucount" = 0 ] && printf '%s' "$G" || printf '%s' "$Y")
 row updates; printf '%s%s pending%s\n' "$uc" "$ucount" "$N"
 
+# ---------- reboot needed ----------
+# Only rendered when true. A row that says "no" every single day teaches you
+# to stop reading it. The modules-directory check is the load-bearing signal:
+# if the running kernel's modules are gone you can no longer modprobe
+# anything, which on a vfio/amdgpu box you will feel at the worst moment.
+rk=$(uname -r); rneed= rwhy=
+if [ ! -d "/usr/lib/modules/$rk" ] && [ ! -d "/lib/modules/$rk" ]; then
+  rneed=1; rwhy="modules for $rk are gone"
+elif command -v pacman >/dev/null 2>&1; then
+  rmatch=
+  for kp in linux linux-lts linux-zen linux-hardened linux-rt; do
+    kv=$(pacman -Q "$kp" 2>/dev/null | awk '{print $2}')
+    [ -n "$kv" ] || continue
+    # uname 7.1.6-arch1-1  vs  pacman 7.1.6.arch1-1 — normalise separators
+    [ "${kv//-/.}" = "${rk//-/.}" ] && { rmatch=1; break; }
+    rwhy="$kp $kv installed, running $rk"
+  done
+  [ -z "$rmatch" ] && [ -n "$rwhy" ] && rneed=1
+fi
+[ -n "$rneed" ] && { row reboot
+  printf '%s● required%s   %s%s%s\n' "$Y" "$N" "$DIM" "$rwhy" "$N"; }
+
 # ---------- arch news (informant; cached + refreshed in background) ----------
 # `informant list --unread` has no side effects (unlike `informant check`,
 # which marks a lone item read). Never blocks login: count comes from cache.
@@ -346,6 +559,92 @@ if command -v mullvad >/dev/null 2>&1; then
     *[Cc]onnected*)                 printf '%s%s%s\n' "$G" "$ms" "$N" ;;
     *)                              printf '%s%s%s\n' "$Y" "${ms:-unknown}" "$N" ;;
   esac
+fi
+
+# ---------- the wire ----------
+# Every row here prints cache and forks a refresh at most. Nothing blocks.
+if [ "$SH_WIRE" != 0 ]; then
+
+  if [ ${#SH_SITES[@]} -gt 0 ]; then
+    wire_refresh sites w_sites "$SH_TTL_SITES"
+    row sites; first=1; any=
+    while IFS='|' read -r host code ms; do
+      [ -z "$host" ] && continue; any=1
+      case $code in 2*|3*) sc=$G ;; *) sc=$R ;; esac
+      [ $first -eq 1 ] || printf '%s  ·  %s' "$DIM" "$N"; first=0
+      printf '%s●%s %s%s%s' "$sc" "$N" "$DIM" "$host" "$N"
+      [ "$TW" -ge 78 ] && printf ' %s%s%s %s%sms%s' "$sc" "$code" "$N" "$DIM" "$ms" "$N"
+    done < <(wire_read sites)
+    if [ -z "$any" ]; then printf '%schecking…%s' "$DIM" "$N"
+    elif sa=$(wire_age sites); then printf '   %s(%sm ago)%s' "$DIM" "$sa" "$N"; fi
+    echo
+  fi
+
+  if [ -n "$SH_WEATHER" ]; then
+    wire_refresh weather w_weather "$SH_TTL_WEATHER"
+    IFS='|' read -r wt wc < <(wire_read weather)
+    row weather
+    if [ -n "$wt" ]; then
+      case ${wc:-x} in                      # WMO code -> words
+        0)      wd=clear        ;; 1|2)    wd='mostly clear' ;; 3)     wd=overcast ;;
+        45|48)  wd=fog          ;; 5[1-7]) wd=drizzle        ;; 6[1-7]) wd=rain ;;
+        7[1-7]) wd=snow         ;; 8[0-2]) wd=showers        ;; 85|86) wd='snow showers' ;;
+        9[5-9]) wd=thunderstorm ;; *)      wd='—' ;;
+      esac
+      printf '%s%s°C%s   %s%s%s\n' "$P" "$wt" "$N" "$DIM" "$wd" "$N"
+    else
+      printf '%schecking…%s\n' "$DIM" "$N"
+    fi
+  fi
+
+  if [ ${#SH_TWITCH[@]} -gt 0 ] || [ ${#SH_YOUTUBE[@]} -gt 0 ]; then
+    [ ${#SH_TWITCH[@]}  -gt 0 ] && wire_refresh twitch  w_twitch  "$SH_TTL_TWITCH"
+    [ ${#SH_YOUTUBE[@]} -gt 0 ] && wire_refresh youtube w_youtube "$SH_TTL_YOUTUBE"
+    lnames=(); lstates=(); lextras=()
+    while IFS='|' read -r svc name state extra; do
+      [ -z "$name" ] && continue
+      lnames+=("$name"); lstates+=("$state"); lextras+=("$extra")
+    done < <(wire_read twitch; wire_read youtube)
+    row live
+    if [ ${#lnames[@]} -eq 0 ]; then
+      printf '%schecking…%s' "$DIM" "$N"
+    else
+      # Names always render; the stream title/uptime is a luxury that only
+      # gets printed while budget remains. Several live channels each with a
+      # 44-char title will overrun any pane, so spend the width explicitly.
+      used=14; onthisline=0                  # gutter + label already consumed
+      for li in "${!lnames[@]}"; do
+        lnm=${lnames[li]}; lst=${lstates[li]}; lex=${lextras[li]}
+        lsegw=$(( 2 + ${#lnm} )); lsep=0
+        [ $onthisline -gt 0 ] && lsep=3
+        # wrap to a continuation row rather than run off the pane — the names
+        # alone will outgrow any width once you follow a handful of channels
+        if [ $onthisline -gt 0 ] && [ $(( used + lsep + lsegw )) -gt $(( TW - 12 )) ]; then
+          echo; row ''; used=14; lsep=0; onthisline=0
+        fi
+        [ $lsep -gt 0 ] && { printf '   '; used=$((used+3)); }
+        case $lst in
+          live) printf '%s●%s %s%s' "$G" "$N" "$lnm" "$N"; used=$((used+lsegw))
+                lroom=$(( TW - used - 14 ))
+                if [ -n "$lex" ] && [ "$lroom" -gt 12 ]; then
+                  printf ' %s%s%s' "$DIM" "${lex:0:$lroom}" "$N"
+                  used=$(( used + 1 + ${#lex} )); [ "$used" -gt "$TW" ] && used=$TW
+                fi ;;
+          off)  printf '%s○ %s%s' "$DIM" "$lnm" "$N"; used=$((used+lsegw)) ;;
+          *)    printf '%s? %s%s' "$Y"   "$lnm" "$N"; used=$((used+lsegw)) ;;
+        esac
+        onthisline=$((onthisline+1))
+      done
+      # oldest of the two caches — a live flag is only as true as it is fresh
+      lage=
+      for wn in twitch youtube; do
+        wa=$(wire_age "$wn") || continue
+        if [ -z "$lage" ] || [ "$wa" -gt "$lage" ]; then lage=$wa; fi
+      done
+      [ -n "$lage" ] && printf '   %s(%sm ago)%s' "$DIM" "$lage" "$N"
+    fi
+    echo
+  fi
 fi
 
 # ---------- footer ----------

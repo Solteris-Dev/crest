@@ -1,0 +1,28 @@
+# ~/.config/sys-health/config — sourced as shell by sys-health.
+# Anything here overrides the script's defaults, so the script itself never
+# needs editing (and stays a clean `git pull` away from upstream).
+
+# df targets for the disk row
+SH_DISKS=(/ /home /run/media/solteris/ws-hdd1)
+
+# ---- the wire: network-backed rows -------------------------------------
+# All off until you opt in. Flip SH_WIRE to 1 and fill in whichever rows you
+# actually want; empty ones simply don't render.
+SH_WIRE=0
+
+# Uptime check — any URL. Renders: ● host 200 34ms
+# SH_SITES=("https://example.com")
+
+# Weather via open-meteo (no API key, no account). "lat,lon"
+# SH_WEATHER="47.61,-122.33"
+
+# Live checks. Twitch is ~30 B per channel; YouTube is ~190 KB per channel
+# (see SH_TTL_YOUTUBE before adding many).
+# SH_TWITCH=("channelname")
+# SH_YOUTUBE=("UCxxxxxxxxxxxxxxxxxxxxxx")     # channel ID, not @handle
+
+# Per-row refresh intervals, in seconds. Defaults shown.
+# SH_TTL_SITES=300
+# SH_TTL_WEATHER=1800
+# SH_TTL_TWITCH=120
+# SH_TTL_YOUTUBE=1800

@@ -1,19 +1,61 @@
 #!/usr/bin/env bash
-# Poll SMART for the fixed disks and write a compact cache the login banner reads.
-# Line format:  dev|TYPE|HEALTH|tempC|life%|reallocated
-out=/var/lib/sys-health/smart.tmp
+# Poll SMART for the fixed disks and write a compact cache the login banner
+# reads. Runs as root from a systemd timer so the banner itself stays
+# unprivileged — it only ever reads the result.
+#
+# Line format:  dev|TYPE|HEALTH|tempC|life%|errors
+#
+# Device list: $SMART_DEVS if set (space-separated, e.g. "sda nvme0n1"),
+# otherwise every real disk lsblk reports. zram/loop/ram/sr are excluded —
+# note zram reports TYPE=disk, so filtering on type alone is not enough.
+
+outdir=/var/lib/sys-health
+out="$outdir/smart.tmp"
+mkdir -p "$outdir"
 : > "$out"
-for d in sda sdb sdc sdd; do
+
+[ -r /etc/sys-health/smart.conf ] && . /etc/sys-health/smart.conf
+
+if [ -n "${SMART_DEVS:-}" ]; then
+  devs=$SMART_DEVS
+else
+  devs=$(lsblk -dno NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}' \
+         | grep -Ev '^(loop|zram|ram|sr|fd)')
+fi
+
+for d in $devs; do
   [ -b "/dev/$d" ] || continue
   info=$(smartctl -HA "/dev/$d" 2>/dev/null) || continue
   [ -z "$info" ] && continue
-  rota=$(cat "/sys/block/$d/queue/rotational" 2>/dev/null)
-  type=$([ "$rota" = 0 ] && echo SSD || echo HDD)
-  health=$(awk '/overall-health/{print $NF}' <<<"$info"); health=${health:-UNKNOWN}
-  temp=$(awk '/Temperature_Celsius|Airflow_Temperature_Cel/{print $10; exit}' <<<"$info")
-  life=$(awk '/Wear_Leveling_Count/{print $4+0; exit}' <<<"$info")          # normalized ~ % life left (SSD)
-  realloc=$(awk '/Reallocated_Sector_Ct/{print $10+0; exit}' <<<"$info"); realloc=${realloc:-0}
-  printf '%s|%s|%s|%s|%s|%s\n' "$d" "$type" "$health" "${temp:-?}" "${life:--}" "$realloc" >> "$out"
+
+  case $d in
+    nvme*) type=NVME ;;
+    *)     rota=$(cat "/sys/block/$d/queue/rotational" 2>/dev/null)
+           type=$([ "$rota" = 0 ] && echo SSD || echo HDD) ;;
+  esac
+
+  # ATA:  "SMART overall-health self-assessment test result: PASSED"
+  # NVMe: same line, or "SMART Health Status: OK" on some controllers
+  health=$(awk -F: '/overall-health/      {gsub(/ /,"",$NF); print $NF; exit}
+                    /SMART Health Status/ {gsub(/ /,"",$NF); print $NF; exit}' <<<"$info")
+  case ${health:-} in OK) health=PASSED ;; '') health=UNKNOWN ;; esac
+
+  if [ "$type" = NVME ]; then
+    # NVMe exposes a health log, not ATA attribute rows — different names
+    temp=$(awk -F: '/^Temperature:/                     {gsub(/[^0-9]/,"",$2); print $2; exit}' <<<"$info")
+    used=$(awk -F: '/Percentage Used/                   {gsub(/[^0-9]/,"",$2); print $2; exit}' <<<"$info")
+    errs=$(awk -F: '/Media and Data Integrity Errors/   {gsub(/[^0-9]/,"",$2); print $2+0; exit}' <<<"$info")
+    if [ -n "$used" ]; then life=$((100 - used)); else life=-; fi
+  else
+    temp=$(awk '/Temperature_Celsius|Airflow_Temperature_Cel/ {print $10; exit}' <<<"$info")
+    life=$(awk '/Wear_Leveling_Count|Percent_Lifetime_Remain|SSD_Life_Left/ {print $4+0; exit}' <<<"$info")
+    errs=$(awk '/Reallocated_Sector_Ct/ {print $10+0; exit}' <<<"$info")
+    life=${life:--}
+  fi
+
+  printf '%s|%s|%s|%s|%s|%s\n' \
+    "$d" "$type" "$health" "${temp:-?}" "${life:--}" "${errs:-0}" >> "$out"
 done
-mv "$out" /var/lib/sys-health/smart
-chmod 0644 /var/lib/sys-health/smart
+
+mv "$out" "$outdir/smart"
+chmod 0644 "$outdir/smart"
