@@ -240,7 +240,10 @@ if [ "$SH_CREST" != 0 ] && [ "$TW" -ge 66 ]; then
   done
   # volatile half: this exact moment leaves its mark
   read -r cup _ < /proc/uptime; read -r cl1 _ < /proc/loadavg
-  cs=$(( cs ^ (RANDOM<<17) ^ (RANDOM<<2) ^ ${cup%.*} ^ ${cl1//[!0-9]/} ))
+  # loadavg "0.19" digit-strips to "019" — force base 10 or bash reads it as
+  # (invalid) octal and the whole crest aborts.
+  cl1=${cl1//[!0-9]/}; cl1=$(( 10#${cl1:-0} ))
+  cs=$(( cs ^ (RANDOM<<17) ^ (RANDOM<<2) ^ ${cup%.*} ^ cl1 ))
   c_rnd() {  # xorshift32
     cs=$(( (cs ^ (cs<<13)) & 0xFFFFFFFF ))
     cs=$((  cs ^ (cs>>17) ))
