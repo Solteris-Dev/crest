@@ -227,10 +227,30 @@ TW=${TW:-${COLUMNS:-80}}
 # moment (uptime, loadavg, $RANDOM) so no two renders match. One shot at
 # render time — pure bash arithmetic, no subprocess, nothing animates.
 # Opt out with SYS_HEALTH_CREST=0.
-CREST0= CREST1=
-# title ends ~col 46; crest needs cols 51-65. Below 66 it sits out entirely —
-# a crest that wraps is worse than no crest.
-if [ "$SH_CREST" != 0 ] && [ "$TW" -ge 66 ]; then
+# The title is built first because its visible width decides which crest
+# tier fits beside it.
+ctitle=$(printf ' %s╭─%s %s%ssystem health%s   %s%s · %s%s' \
+  "$PD" "$N" "$BLD" "$P" "$N" "$DIM" "$(uname -n)" "$(date '+%a %H:%M')" "$N")
+ce=$'\e'; ctw=${ctitle//$ce\[*([0-9;])m/}; ctw=${#ctw}
+
+CREST0= CREST1= CW=0 CH=0 CPAD=49
+# Tiers, widest first. A crest that wraps is worse than no crest, so each
+# tier is sized from the measured pane rather than hoped for:
+#   full  ≥66 cols   7x2 half-grid → 14 wide, pinned at col 51 as always
+#   mini            2..6 x2, mirrored, right-aligned after the title
+#   micro           one row on the gutter line, which is otherwise empty
+if [ "$SH_CREST" != 0 ]; then
+  if [ "$TW" -ge 66 ]; then
+    CW=7 CH=2
+  elif [ $(( TW - ctw - 3 )) -ge 4 ]; then
+    CW=$(( (TW - ctw - 3) / 2 )); [ "$CW" -gt 7 ] && CW=7; CH=2
+    CPAD=$(( TW - 2*CW - 2 ))     # title pad + 2-space gap + crest = TW
+  elif [ "$TW" -ge 12 ]; then
+    CW=$(( (TW - 4) / 2 )); [ "$CW" -gt 7 ] && CW=7; CH=1
+    CPAD=$(( TW - 2*CW - 1 ))
+  fi
+fi
+if [ "$CW" -gt 0 ]; then
   # stable half of the seed: djb2 over machine-id
   cmid=$(cat /etc/machine-id 2>/dev/null); cmid=${cmid:-$(uname -n)}
   cs=5381
@@ -249,11 +269,13 @@ if [ "$SH_CREST" != 0 ] && [ "$TW" -ge 66 ]; then
     cs=$((  cs ^ (cs>>17) ))
     cs=$(( (cs ^ (cs<<5))  & 0xFFFFFFFF )); }
 
-  # bishop walk on the 7x2 half-grid; counts pile up where it lingers
-  CW=7 CH=2; ccnt=()
+  # bishop walk on the CWxCH half-grid; counts pile up where it lingers.
+  # Steps scale with cell count (36 on the full 7x2) so a small grid keeps
+  # the same texture instead of saturating to solid blocks.
+  ccnt=(); csteps=$(( CW*CH*36/14 )); [ "$csteps" -lt 6 ] && csteps=6
   for ((ci=0; ci<CW*CH; ci++)); do ccnt[ci]=0; done
   cx=$(( cs % CW )); cy=$(( (cs>>4) % CH ))
-  for ((ci=0; ci<36; ci++)); do
+  for ((ci=0; ci<csteps; ci++)); do
     c_rnd
     case $(( cs & 3 )) in
       0) ((cx>0))     && ((cx--)); ((cy>0))     && ((cy--)) ;;
@@ -289,12 +311,14 @@ fi
 
 # ---------- header ----------
 echo
-ctitle=$(printf ' %s╭─%s %s%ssystem health%s   %s%s · %s%s' \
-  "$PD" "$N" "$BLD" "$P" "$N" "$DIM" "$(uname -n)" "$(date '+%a %H:%M')" "$N")
-if [ -n "$CREST0" ]; then
+if [ "$CH" -eq 2 ]; then
   # crest rides the two lines the header already owns — costs zero rows
-  printf '%s  %s\n' "$(col "$ctitle" 49)" "$CREST0"
-  printf '%s  %s\n' "$(col "$PD │$N" 49)" "$CREST1"
+  printf '%s  %s\n' "$(col "$ctitle" "$CPAD")" "$CREST0"
+  printf '%s  %s\n' "$(col "$PD │$N" "$CPAD")" "$CREST1"
+elif [ "$CH" -eq 1 ]; then
+  # micro: the title keeps its line, the crest takes the gutter line
+  printf '%s\n' "$ctitle"
+  printf '%s%s\n' "$(col "$PD │$N" "$CPAD")" "$CREST0"
 else
   printf '%s\n' "$ctitle"
   gut
@@ -455,10 +479,28 @@ echo
 SMART=/var/lib/sys-health/smart
 if [ -r "$SMART" ]; then
   age=$(( ( $(date +%s) - $(stat -c %Y "$SMART" 2>/dev/null || echo 0) ) / 60 ))
-  if [ "$TW" -lt 92 ]; then
-    # narrow: the per-drive spread (~90 cols on 4 drives) collapses to a
-    # summary that keeps the two things worth knowing — failures and the
-    # worst wear figure. Details are one `sys-health` away in a wide pane.
+  # Build the per-drive spread first so it can be measured: it is ~90 cols on
+  # four drives and ~115 on five, so no fixed width threshold can know whether
+  # it fits. If it doesn't, collapse to a summary that keeps the two things
+  # worth knowing — failures and the worst wear figure. Details are one
+  # `sys-health` away in a wide pane.
+  wide=; first=1
+  while IFS='|' read -r dev typ health temp life realloc; do
+    [ -z "$dev" ] && continue
+    [ $first -eq 1 ] || wide+='   '; first=0
+    if [ "$health" = "PASSED" ]; then hcol=$G; else hcol=$R; fi
+    if [ -n "$life" ] && [ "$life" != "-" ]; then
+      lc2=$(cold "$life" 20 10); extra="$lc2${life}% life$N"
+    else
+      extra="${DIM}${realloc:-0} realloc$N"; [ "${realloc:-0}" != 0 ] && extra="$R${realloc} realloc$N"
+    fi
+    wide+="${DIM}${dev}${N} ${hcol}●${N} ${extra}"
+  done < "$SMART"
+  wide+="   ${DIM}(${age}m ago)${N}"
+  bare=${wide//$ce\[*([0-9;])m/}
+  if [ $(( 13 + ${#bare} )) -le "$TW" ]; then     # 13 = gutter + label
+    row ssd; printf '%s\n' "$wide"
+  else
     nd=0; nbad=0; badlist=; wl=
     while IFS='|' read -r dev typ health temp life realloc; do
       [ -z "$dev" ] && continue
@@ -475,20 +517,6 @@ if [ -r "$SMART" ]; then
     else
       printf '%s● %s failing:%s%s%s' "$R" "$nbad" "$N" "$R" "$badlist" "$N"
     fi
-    printf '   %s(%sm ago)%s\n' "$DIM" "$age" "$N"
-  else
-    row ssd; first=1
-    while IFS='|' read -r dev typ health temp life realloc; do
-      [ -z "$dev" ] && continue
-      [ $first -eq 1 ] || printf '   '; first=0
-      if [ "$health" = "PASSED" ]; then hcol=$G; else hcol=$R; fi
-      if [ -n "$life" ] && [ "$life" != "-" ]; then
-        lc2=$(cold "$life" 20 10); extra="$lc2${life}% life$N"
-      else
-        extra="${DIM}${realloc:-0} realloc$N"; [ "${realloc:-0}" != 0 ] && extra="$R${realloc} realloc$N"
-      fi
-      printf '%s%s%s %s %s' "$DIM" "$dev" "$N" "$hcol●$N" "$extra"
-    done < "$SMART"
     printf '   %s(%sm ago)%s\n' "$DIM" "$age" "$N"
   fi
 else

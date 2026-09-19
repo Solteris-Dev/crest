@@ -137,11 +137,18 @@ Two honest caveats about the `live` row:
 install -m 755 sys-health ~/.local/bin/
 ```
 
-Call it from `~/.bashrc` for top-level interactive shells only:
+Call it from `~/.bashrc` for shells whose parent is the terminal itself —
+not tmux panes, `script`, or a nested shell. This checks the parent process
+rather than `SHLVL`, because `SHLVL` is inherited: a terminal launched from a
+shell (or from anything that inherited one) starts its shells at level 2 and
+an `SHLVL == 1` gate silently skips the banner there.
 
 ```sh
-if [ -z "$TMUX" ] && [ "${SHLVL:-1}" -eq 1 ] && command -v sys-health >/dev/null 2>&1; then
-  sys-health
+if [ -z "$TMUX" ] && command -v sys-health >/dev/null 2>&1; then
+  case "$(ps -o comm= -p "$PPID" 2>/dev/null)" in
+    bash|sh|dash|zsh|fish|nu|tmux*|screen*|script|su|sudo|ssh*|sshd*) ;;
+    *) sys-health ;;
+  esac
 fi
 ```
 
@@ -199,11 +206,13 @@ rather than wrapping and shredding the gutter:
 
 | Width | Behavior |
 |---|---|
-| < 92 | per-drive SMART collapses to `● 5 ok · worst life 98%` |
+| per-drive SMART spread wider than the pane (~90 cols on 4 drives, ~115 on 5) | collapses to `● 5 ok · worst life 98%` |
 | < 88 | GPU card name drops |
 | < 78 | site latency drops |
 | < 74 | looking-glass segment drops |
-| < 66 | fan rpm drops; **crest sits out** — a wrapped crest is worse than none |
+| < 66 | fan rpm drops; the crest shrinks to a **mini** crest (2–6 cells per half, mirrored, right-aligned after the title) |
+| title + 6 or less | **micro** crest: one row, on the otherwise-empty gutter line |
+| < 12 | crest sits out — a wrapped crest is worse than none |
 
 No line ever exceeds the terminal width.
 
